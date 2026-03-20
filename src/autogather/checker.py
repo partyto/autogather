@@ -7,7 +7,7 @@
 import httpx
 
 from autogather import config, db
-from autogather.utils import get_logger, retry
+from autogather.utils import RateLimiter, get_logger, retry
 
 logger = get_logger(__name__)
 
@@ -15,11 +15,13 @@ NTS_BATCH_SIZE = 100  # API 1회 최대 100건
 
 
 @retry(max_retries=3, base_delay=2.0)
-def _call_nts_api(biz_numbers: list[str]) -> list[dict]:
+def _call_nts_api(biz_numbers: list[str], rate_limiter: RateLimiter) -> list[dict]:
     """국세청 상태조회 API 호출"""
     api_key = config.NTS_API_KEY
     if not api_key:
         raise RuntimeError("NTS_API_KEY가 설정되지 않았습니다.")
+
+    rate_limiter.acquire()
 
     payload = {"b_no": biz_numbers}
 
@@ -60,6 +62,7 @@ def check_status(limit: int | None = None, db_path: str | None = None) -> dict:
         확인 결과 통계
     """
     db.init_db(db_path)
+    rate_limiter = RateLimiter(requests_per_second=10.0)
 
     conn = db.get_connection(db_path)
     try:
@@ -82,7 +85,7 @@ def check_status(limit: int | None = None, db_path: str | None = None) -> dict:
             biz_numbers = [bno for _, bno in batch]
 
             try:
-                results = _call_nts_api(biz_numbers)
+                results = _call_nts_api(biz_numbers, rate_limiter)
             except Exception as e:
                 logger.error("API 호출 실패 (배치 %d~%d): %s", batch_start, batch_start + len(batch), e)
                 fail += len(batch)

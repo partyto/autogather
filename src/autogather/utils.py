@@ -49,6 +49,25 @@ def retry(max_retries: int = 3, base_delay: float = 1.0):
     return decorator
 
 
+class RateLimiter:
+    """간단한 토큰 버킷 방식 Rate Limiter.
+
+    API 호출 전 acquire()를 호출하면 초당 허용 횟수를 초과하지 않도록
+    필요 시 sleep합니다.
+    """
+
+    def __init__(self, requests_per_second: float = 10.0):
+        self._min_interval = 1.0 / requests_per_second
+        self._last_call = 0.0
+
+    def acquire(self):
+        now = time.monotonic()
+        elapsed = now - self._last_call
+        if elapsed < self._min_interval:
+            time.sleep(self._min_interval - elapsed)
+        self._last_call = time.monotonic()
+
+
 def format_biz_reg_no(raw: str) -> str | None:
     """사업자등록번호를 10자리 숫자 문자열로 정규화. 유효하지 않으면 None."""
     if not raw:

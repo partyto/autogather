@@ -65,6 +65,8 @@ def get_connection(db_path: str | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA cache_size=-64000")  # 64MB
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")
     return conn
@@ -200,6 +202,30 @@ def finish_sync_log(
         (total, success, fail, status, log_id),
     )
     conn.commit()
+
+
+def cleanup_check_history(conn: sqlite3.Connection, days: int = 90) -> int:
+    """오래된 체크 이력 정리. 상태가 변경된 기록은 보존."""
+    cur = conn.execute(
+        """DELETE FROM check_history
+           WHERE checked_at < datetime('now', ?)
+           AND prev_status = new_status""",
+        (f"-{days} days",),
+    )
+    count = cur.rowcount
+    conn.commit()
+    logger.info("%d일 이전 변경 없는 이력 %d건 삭제", days, count)
+    return count
+
+
+def lookup_restaurant(conn: sqlite3.Connection, biz_reg_no: str) -> dict | None:
+    """사업자등록번호로 매장 조회"""
+    row = conn.execute(
+        "SELECT * FROM restaurants WHERE biz_reg_no = ?", (biz_reg_no,)
+    ).fetchone()
+    if not row:
+        return None
+    return dict(row)
 
 
 def get_stats(conn: sqlite3.Connection) -> dict:

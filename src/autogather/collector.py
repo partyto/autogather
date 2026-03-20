@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 import httpx
-import pandas as pd
+from openpyxl import load_workbook
 
 from autogather import config, db
 from autogather.utils import format_biz_reg_no, get_logger, retry
@@ -34,50 +34,69 @@ BATCH_SIZE = 5000
 
 @retry(max_retries=3, base_delay=2.0)
 def download_localdata_file(dest_path: str | None = None) -> str:
-    """LOCALDATA 일반음식점 xlsx 파일 다운로드"""
+    """LOCALDATA 일반음식점 xlsx 파일을 스트리밍으로 다운로드"""
     if dest_path is None:
         dest_path = tempfile.mktemp(suffix=".xlsx")
 
     logger.info("LOCALDATA 파일 다운로드 시작: %s", config.LOCALDATA_RESTAURANT_URL)
     with httpx.Client(timeout=300, follow_redirects=True) as client:
-        resp = client.get(config.LOCALDATA_RESTAURANT_URL)
-        resp.raise_for_status()
-        Path(dest_path).write_bytes(resp.content)
+        with client.stream("GET", config.LOCALDATA_RESTAURANT_URL) as resp:
+            resp.raise_for_status()
+            with open(dest_path, "wb") as f:
+                for chunk in resp.iter_bytes(chunk_size=65536):
+                    f.write(chunk)
 
     size_mb = Path(dest_path).stat().st_size / (1024 * 1024)
     logger.info("다운로드 완료: %.1fMB → %s", size_mb, dest_path)
     return dest_path
 
 
-def parse_xlsx(file_path: str) -> pd.DataFrame:
-    """xlsx 파일을 파싱하여 필요한 컬럼만 추출"""
-    logger.info("파일 파싱 시작: %s", file_path)
-    df = pd.read_excel(file_path, engine="openpyxl", dtype=str)
+def _iter_xlsx_rows(file_path: str):
+    """openpyxl read_only 모드로 xlsx를 행 단위 스트리밍.
 
-    # 존재하는 컬럼만 매핑
-    rename_map = {k: v for k, v in _COLUMN_MAP.items() if k in df.columns}
-    df = df.rename(columns=rename_map)
+    메모리에 전체 파일을 올리지 않고 한 행씩 yield합니다.
+    """
+    wb = load_workbook(file_path, read_only=True, data_only=True)
+    ws = wb.active
 
-    # 필요한 컬럼만 선택
-    target_cols = [c for c in _COLUMN_MAP.values() if c in df.columns]
-    df = df[target_cols]
+    headers = None
+    header_indices = {}  # col_index -> db_field_name
 
-    # 사업자등록번호 정규화
-    if "biz_reg_no" in df.columns:
-        df["biz_reg_no"] = df["biz_reg_no"].apply(
-            lambda x: format_biz_reg_no(str(x)) if pd.notna(x) else None
-        )
+    for row_idx, row in enumerate(ws.iter_rows(values_only=True)):
+        if row_idx == 0:
+            # 헤더 행: 컬럼 매핑 구성
+            headers = [str(cell) if cell else "" for cell in row]
+            for col_idx, header in enumerate(headers):
+                if header in _COLUMN_MAP:
+                    header_indices[col_idx] = _COLUMN_MAP[header]
+            if not header_indices:
+                raise ValueError("xlsx 파일에서 매핑 가능한 컬럼을 찾지 못했습니다.")
+            logger.info("매핑된 컬럼: %s", list(header_indices.values()))
+            continue
 
-    # management_no가 없는 행 제거
-    if "management_no" in df.columns:
-        df = df.dropna(subset=["management_no"])
+        # 데이터 행
+        record = {}
+        for col_idx, field_name in header_indices.items():
+            val = row[col_idx] if col_idx < len(row) else None
+            record[field_name] = str(val) if val is not None else None
 
-    logger.info("파싱 완료: %d건", len(df))
-    return df
+        # management_no 필수
+        if not record.get("management_no"):
+            continue
+
+        # 사업자등록번호 정규화
+        if record.get("biz_reg_no"):
+            record["biz_reg_no"] = format_biz_reg_no(record["biz_reg_no"])
+
+        yield record
+
+    wb.close()
 
 
 def collect_from_file(file_path: str | None = None, db_path: str | None = None) -> dict:
     """파일에서 매장 데이터를 수집하여 DB에 저장
+
+    openpyxl read_only 모드로 스트리밍하여 메모리 효율적으로 처리합니다.
 
     Args:
         file_path: xlsx 파일 경로. None이면 LOCALDATA에서 다운로드.
@@ -94,13 +113,7 @@ def collect_from_file(file_path: str | None = None, db_path: str | None = None) 
         file_path = download_localdata_file()
         downloaded = True
 
-    try:
-        df = parse_xlsx(file_path)
-    finally:
-        if downloaded:
-            Path(file_path).unlink(missing_ok=True)
-
-    total = len(df)
+    total = 0
     success = 0
     fail = 0
 
@@ -108,21 +121,30 @@ def collect_from_file(file_path: str | None = None, db_path: str | None = None) 
     try:
         log_id = db.create_sync_log(conn, "collect")
 
-        # 배치 처리
-        for start in range(0, total, BATCH_SIZE):
-            batch = df.iloc[start : start + BATCH_SIZE]
-            rows = batch.where(pd.notna(batch), None).to_dict("records")
-            count = db.upsert_restaurants(conn, rows)
+        batch = []
+        for record in _iter_xlsx_rows(file_path):
+            batch.append(record)
+            total += 1
+
+            if len(batch) >= BATCH_SIZE:
+                count = db.upsert_restaurants(conn, batch)
+                conn.commit()
+                success += count
+                fail += len(batch) - count
+                logger.info(
+                    "진행: %d건 처리 (성공: %d, 실패: %d)",
+                    total,
+                    success,
+                    fail,
+                )
+                batch = []
+
+        # 남은 배치 처리
+        if batch:
+            count = db.upsert_restaurants(conn, batch)
             conn.commit()
             success += count
-            fail += len(rows) - count
-            logger.info(
-                "진행: %d/%d (성공: %d, 실패: %d)",
-                min(start + BATCH_SIZE, total),
-                total,
-                success,
-                fail,
-            )
+            fail += len(batch) - count
 
         db.finish_sync_log(conn, log_id, total, success, fail)
     except Exception:
@@ -130,6 +152,8 @@ def collect_from_file(file_path: str | None = None, db_path: str | None = None) 
         raise
     finally:
         conn.close()
+        if downloaded:
+            Path(file_path).unlink(missing_ok=True)
 
     result = {"total": total, "success": success, "fail": fail}
     logger.info("수집 완료: %s", result)

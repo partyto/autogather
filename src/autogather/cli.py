@@ -80,6 +80,48 @@ def status():
 
 
 @cli.command()
+@click.argument("biz_reg_no")
+def lookup(biz_reg_no: str):
+    """사업자등록번호로 매장 조회"""
+    from autogather.utils import format_biz_reg_no
+
+    normalized = format_biz_reg_no(biz_reg_no)
+    if not normalized:
+        click.echo(f"유효하지 않은 사업자등록번호: {biz_reg_no}")
+        raise SystemExit(1)
+
+    db.init_db()
+    conn = db.get_connection()
+    try:
+        result = db.lookup_restaurant(conn, normalized)
+    finally:
+        conn.close()
+
+    if not result:
+        click.echo(f"매장을 찾을 수 없습니다: {normalized}")
+        raise SystemExit(1)
+
+    click.echo(f"\n=== 매장 정보 ({normalized}) ===")
+    for key, val in result.items():
+        if val is not None:
+            click.echo(f"  {key}: {val}")
+
+
+@cli.command()
+@click.option("--days", default=90, type=int, help="보존 기간 (일)")
+def cleanup(days: int):
+    """오래된 체크 이력 정리"""
+    db.init_db()
+    conn = db.get_connection()
+    try:
+        count = db.cleanup_check_history(conn, days)
+    finally:
+        conn.close()
+
+    click.echo(f"{days}일 이전 이력 {count}건 삭제 완료")
+
+
+@cli.command()
 def schedule():
     """스케줄러 시작 (데몬 모드)"""
     from autogather.scheduler import start

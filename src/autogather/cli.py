@@ -131,6 +131,20 @@ def schedule():
 
 
 @cli.command()
+@click.option("--host", default="0.0.0.0", help="바인드 호스트")
+@click.option("--port", default=8000, type=int, help="포트 번호")
+def serve(host: str, port: int):
+    """API 서버 시작 (FastAPI + 엑셀 다운로드)"""
+    import uvicorn
+
+    db.init_db()
+    click.echo(f"API 서버 시작: http://{host}:{port}")
+    click.echo(f"  API 문서: http://{host}:{port}/docs")
+    click.echo(f"  엑셀 다운로드: http://{host}:{port}/export/excel")
+    uvicorn.run("autogather.server:app", host=host, port=port)
+
+
+@cli.command()
 def init():
     """데이터베이스 초기화"""
     db.init_db()
